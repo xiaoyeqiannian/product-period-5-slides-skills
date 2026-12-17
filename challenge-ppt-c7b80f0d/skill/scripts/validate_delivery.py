@@ -211,20 +211,22 @@ def pdf_pages(path):
     return count
 
 
-def pdf_page_text(path, page):
+def pdf_text_pages(path):
     exe = shutil.which("pdftotext")
     if not exe:
         return None
     try:
         completed = subprocess.run(
-            [exe, "-f", str(page), "-l", str(page), str(path), "-"],
+            [exe, str(path), "-"],
             capture_output=True,
             text=True,
             timeout=30,
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    return completed.stdout if completed.returncode == 0 else None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.split("\f")
 
 
 def tokens_match(slide_text, page_text):
@@ -408,18 +410,19 @@ def validate(output, case_path):
                 errors.append(f"rendered PDF pages ({pages}) do not match PPTX slides ({slide_count})")
             checks["rendered_pdf_pages"] = pages
             if slide_texts:
-                mismatched = []
-                for number, text in enumerate(slide_texts, 1):
-                    page_text = pdf_page_text(pdfs[0], number)
-                    if page_text is None:
-                        break
-                    if not tokens_match(text, page_text):
-                        mismatched.append(number)
-                if mismatched:
-                    warnings.append(
-                        f"visible text on slides {mismatched} does not fully match the exported PDF pages; "
-                        "verify the PDF was re-exported from the final PPTX"
-                    )
+                pages_text = pdf_text_pages(pdfs[0])
+                if pages_text:
+                    mismatched = []
+                    for number, text in enumerate(slide_texts, 1):
+                        if number > len(pages_text):
+                            break
+                        if not tokens_match(text, pages_text[number - 1]):
+                            mismatched.append(number)
+                    if mismatched:
+                        warnings.append(
+                            f"visible text on slides {mismatched} does not fully match the exported PDF pages; "
+                            "verify the PDF was re-exported from the final PPTX"
+                        )
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             errors.append(f"main PDF is not parseable: {error}")
     preview_dir = output / "previews"

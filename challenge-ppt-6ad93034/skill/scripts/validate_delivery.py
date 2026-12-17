@@ -145,10 +145,23 @@ def parse_pptx(path):
                     text = _all_text(node)
                     if kind == "text" and not text.strip():
                         continue
-                    shapes.append({"kind": kind, "title": is_title,
-                                   "left": geom[0], "top": geom[1],
-                                   "width": geom[2], "height": geom[3],
-                                   "text": text})
+                    cells = None
+                    if kind == "table":
+                        tbl = node.find(".//" + A_NS + "tbl")
+                        if tbl is not None:
+                            cells = []
+                            for tr in tbl.findall(A_NS + "tr"):
+                                row_cells = []
+                                for tc in tr.findall(A_NS + "tc"):
+                                    row_cells.append(_all_text(tc).strip())
+                                cells.append(row_cells)
+                    shape = {"kind": kind, "title": is_title,
+                             "left": geom[0], "top": geom[1],
+                             "width": geom[2], "height": geom[3],
+                             "text": text}
+                    if cells is not None:
+                        shape["cells"] = cells
+                    shapes.append(shape)
                 notes_text = ""
                 slide_rels = _rels(z, part)
                 for typ, target, mode in slide_rels.values():
@@ -168,13 +181,17 @@ def parse_pptx(path):
                 has_table = any(s["kind"] == "table" for s in shapes)
                 has_pic = any(s["kind"] == "picture" for s in shapes)
                 tables = []
+                table_cells = []
                 for s in shapes:
                     if s["kind"] == "table":
                         tables.append(s["text"])
+                        if s.get("cells") is not None:
+                            table_cells.append(s["cells"])
                 info["slides"].append({
                     "index": index, "part": part, "shapes": shapes,
                     "notes": notes_text, "has_table": has_table,
                     "has_picture": has_pic, "table_texts": tables,
+                    "table_cells": table_cells,
                     "title": next((s["text"] for s in shapes if s["title"] and s["text"].strip()), ""),
                 })
             info["ok"] = len(info["slides"]) > 0
@@ -226,6 +243,101 @@ def _intersection_area(a, b):
     return w * h
 
 
+def _ordered_slide_parts(z):
+    names = z.namelist()
+    rels = "ppt/_rels/presentation.xml.rels"
+    relmap = {}
+    if rels in names:
+        try:
+            for r in ET.fromstring(z.read(rels)):
+                target = r.get("Target")
+                if target:
+                    relmap[r.get("Id")] = posixpath.normpath(
+                        posixpath.join("ppt", target)).lstrip("/")
+        except Exception:
+            pass
+    out = []
+    if "ppt/presentation.xml" in names:
+        try:
+            pres = ET.fromstring(z.read("ppt/presentation.xml"))
+            for node in pres.findall(".//" + P_NS + "sldIdLst/" + P_NS + "sldId"):
+                rid = node.get(R_NS + "id")
+                if rid in relmap:
+                    out.append(relmap[rid])
+        except Exception:
+            pass
+    if not out:
+        out = sorted(n for n in names if re.match(r"ppt/slides/slide\d+\.xml$", n))
+    return out
+
+
+def _load_task_requirements(case_dir):
+    """Best-effort parse of task.md/material/workorder in the case directory."""
+    if not case_dir or not os.path.isdir(case_dir):
+        return {}
+    try:
+        import inspect_inputs
+    except Exception:
+        return {}
+    task_text = ""
+    for name in ("task.md", "task.txt", "task.json"):
+        p = os.path.join(case_dir, name)
+        if os.path.isfile(p):
+            if name.endswith(".json"):
+                try:
+                    task_text += "\n" + inspect_inputs._text_of(
+                        json.loads(inspect_inputs._read_text(p)))
+                except Exception:
+                    pass
+            else:
+                task_text += "\n" + inspect_inputs._read_text(p)
+    material = None
+    workorder = None
+    for root, dirs, files in os.walk(case_dir):
+        dirs.sort()
+        for f in sorted(files):
+            low = f.lower()
+            if material is None and low.startswith("material") and low.endswith(".json"):
+                material = _load_json(os.path.join(root, f))
+            if workorder is None and "workorder" in low and low.endswith(".json"):
+                workorder = _load_json(os.path.join(root, f))
+    if not task_text.strip() and material is None and workorder is None:
+        return {}
+    files = []
+    for root, dirs, fs in os.walk(case_dir):
+        for f in sorted(fs):
+            files.append({"path": os.path.relpath(os.path.join(root, f), case_dir)})
+    return inspect_inputs.parse_requirements(task_text, material, workorder, files)
+
+
+def _starting_preservation(starting, out_pptx, change_log):
+    """Return (blockers, warnings) comparing untouched slide XML to the starting deck."""
+    blockers, warnings = [], []
+    try:
+        with zipfile.ZipFile(starting) as zs, zipfile.ZipFile(out_pptx) as zo:
+            sp = _ordered_slide_parts(zs)
+            op = _ordered_slide_parts(zo)
+            if len(sp) != len(op):
+                return (["starting-slide-count: output has %d slides vs starting deck %d" % (
+                    len(op), len(sp))], warnings)
+            touched = set()
+            if isinstance(change_log, list):
+                for e in change_log:
+                    if isinstance(e, dict) and isinstance(e.get("slide_index"), int):
+                        touched.add(e["slide_index"])
+            changed = []
+            for i, (a, b) in enumerate(zip(sp, op)):
+                if i in touched:
+                    continue
+                if zs.read(a) != zo.read(b):
+                    changed.append(i + 1)
+            if changed:
+                blockers.append("starting-slides-changed: untouched slide(s) %s differ from starting deck" % changed)
+    except Exception as e:
+        warnings.append("starting-preservation: could not compare (%s)" % e)
+    return blockers, warnings
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--output", required=True)
@@ -234,6 +346,8 @@ def main():
     ap.add_argument("--template")
     ap.add_argument("--starting")
     args = ap.parse_args()
+    case_dir = os.path.dirname(os.path.abspath(args.case)) if args.case else "/input"
+    task_req = _load_task_requirements(case_dir)
 
     result_path = os.path.join(args.output, "result.json")
     checks = []
@@ -339,6 +453,23 @@ def main():
         has_results_ref = ("results_slide" in plan) or bool(plan.get("table")) or bool(plan.get("figure"))
         plan_mode = plan.get("mode") or ("edit" if has_edits or has_results_ref else "create")
         create_like = plan_mode == "create" and not has_edits and not has_results_ref
+        # ---- task.md-derived constraints (only when explicitly parsed) -----
+        task_mode = (task_req.get("mode") or {}).get("value")
+        build_mode = build_status.get("mode") if isinstance(build_status, dict) else None
+        if task_mode and build_mode and task_mode != build_mode:
+            blockers.append("task-mode: build mode %r != task mode %r" % (build_mode, task_mode))
+        task_count = (task_req.get("slide_count") or {}).get("value")
+        if isinstance(task_count, int):
+            if slides and len(slides) != task_count:
+                blockers.append("task-slide-count: task requires %d slides but deck has %d" % (
+                    task_count, len(slides)))
+            declared_plan_count = plan.get("slide_count")
+            if create_like and plan_slides and len(plan_slides) != task_count:
+                blockers.append("task-plan-slide-count: task requires %d slides but plan has %d" % (
+                    task_count, len(plan_slides)))
+            if isinstance(declared_plan_count, int) and declared_plan_count != task_count:
+                blockers.append("task-plan-slide-count: task requires %d slides but plan declares %d" % (
+                    task_count, declared_plan_count))
         if create_like and plan_slides:
             if len(slides) != len(plan_slides):
                 blockers.append("slide-count: plan has %d slides but deck has %d" % (
@@ -364,6 +495,59 @@ def main():
                         entry.get("slide_index"), entry.get("action"), entry.get("path")))
                 if isinstance(entry, dict) and entry.get("action") == "skip_results_objects":
                     blockers.append("results-objects-skipped: %s" % entry.get("error"))
+
+        # task-specified text edits must be actually applied
+        clog = change_log if isinstance(change_log, list) else []
+        for te in task_req.get("edits") or []:
+            tfind, trepl = str(te.get("find", "")), str(te.get("replace", ""))
+            matched = [e for e in clog
+                       if isinstance(e, dict) and e.get("action") == "replace_text"
+                       and str(e.get("find")) == tfind and str(e.get("replace")) == trepl
+                       and (e.get("replacements") or 0) > 0]
+            if not matched:
+                blockers.append("task-edit-missing: task requires %r -> %r but change-log has no applied replacement" % (
+                    tfind, trepl))
+            else:
+                tidx = te.get("slide_index")
+                if isinstance(tidx, int) and not any(e.get("slide_index") == tidx for e in matched):
+                    blockers.append("task-edit-slide: task requires %r -> %r on slide %d" % (
+                        tfind, trepl, tidx + 1))
+
+        # top-level results objects on the target slide (edit/adapt plans)
+        if not create_like and isinstance(plan.get("results_slide"), int):
+            target = plan["results_slide"]
+            if 0 <= target < len(slides):
+                if plan.get("table") and not slides[target]["has_table"]:
+                    blockers.append("results-table-missing: slide %d has no editable table" % (target + 1))
+                if plan.get("figure") and not slides[target]["has_picture"]:
+                    blockers.append("results-figure-missing: slide %d has no embedded picture" % (target + 1))
+
+        # task-specified literal results-table cells must be present
+        expected_cells = (task_req.get("table_cells") or {}).get("value")
+        if expected_cells and slides:
+            tables = []
+            for sl in slides:
+                for sh in sl["shapes"]:
+                    if sh["kind"] == "table" and sh.get("cells") is not None:
+                        tables.append(sh["cells"])
+            if not tables:
+                blockers.append("task-table-missing: task specifies a results table but deck has no editable table")
+            else:
+                exp_flat = [str(c).strip() for row in expected_cells for c in row]
+                exp_set = set(exp_flat)
+                best_missing = exp_flat
+                found = False
+                for tbl in tables:
+                    flat = [str(c).strip() for row in tbl for c in row]
+                    if flat == exp_flat or exp_set.issubset(set(flat)):
+                        found = True
+                        break
+                    missing = [c for c in exp_flat if c not in flat]
+                    if len(missing) < len(best_missing):
+                        best_missing = missing
+                if not found:
+                    blockers.append("task-table-cells-missing: expected cells %s not found (closest table missing %s)" % (
+                        exp_flat, best_missing))
 
         # notes / citation map presence
         for spec in plan_slides:
@@ -443,24 +627,46 @@ def main():
             if not verified:
                 warnings.append("ledger-unverified: no claim marked verified with a source quote")
 
-        # time budget
+        # time budget (plan budget and, when parsed, the task budget)
         budget = plan.get("time_budget_min")
+        task_budget = (task_req.get("time_budget_min") or {}).get("value")
         durations = [s.get("duration_sec") or s.get("time_sec") for s in plan_slides]
-        if budget is not None:
+        if budget is not None and task_budget is not None:
+            try:
+                if abs(float(budget) - float(task_budget)) > 0.01:
+                    blockers.append("task-time-budget: plan says %.1f min but task requires %.1f min" % (
+                        float(budget), float(task_budget)))
+            except Exception:
+                pass
+        ref_budget = float(task_budget) if task_budget is not None else (
+            float(budget) if budget is not None else None)
+        if ref_budget is not None:
             if all(d is not None for d in durations) and plan_slides:
                 total = sum(float(d) for d in durations)
-                if abs(total - float(budget) * 60) > 1.0:
+                if abs(total - ref_budget * 60) > 1.0:
                     blockers.append("time-budget: sum duration_sec %.1f != budget %.1f sec" % (
-                        total, float(budget) * 60))
+                        total, ref_budget * 60))
             else:
-                warnings.append("time-budget: per-slide duration_sec missing; cannot verify %.1f min budget" % float(budget))
+                warnings.append("time-budget: per-slide duration_sec missing; cannot verify %.1f min budget" % ref_budget)
 
-        # template fidelity when template supplied
-        if args.template and create_like and not os.path.isfile(args.template):
-            blockers.append("template-missing: %s" % args.template)
-        elif args.template and create_like and os.path.isfile(args.template):
+        # template fidelity (auto-detect target-template.pptx when not passed)
+        template_path = args.template
+        if not template_path and create_like:
+            for cand in (os.path.join(case_dir, "target-template.pptx"),
+                         os.path.join(case_dir, "template.pptx")):
+                if os.path.isfile(cand):
+                    template_path = cand
+                    break
+            if not template_path and os.path.isdir(case_dir):
+                for f in sorted(os.listdir(case_dir)):
+                    if f.lower().endswith(".pptx") and "template" in f.lower():
+                        template_path = os.path.join(case_dir, f)
+                        break
+        if template_path and create_like and not os.path.isfile(template_path):
+            blockers.append("template-missing: %s" % template_path)
+        elif template_path and create_like and os.path.isfile(template_path):
             try:
-                with zipfile.ZipFile(args.template) as tz, zipfile.ZipFile(pptx_path) as oz:
+                with zipfile.ZipFile(template_path) as tz, zipfile.ZipFile(pptx_path) as oz:
                     tp = ET.fromstring(tz.read("ppt/presentation.xml"))
                     op = ET.fromstring(oz.read("ppt/presentation.xml"))
                     ts = tp.find(".//" + P_NS + "sldSz")
@@ -468,17 +674,46 @@ def main():
                     if ts is not None and osz is not None and (
                             ts.get("cx") != osz.get("cx") or ts.get("cy") != osz.get("cy")):
                         blockers.append("template-size: slide size differs from template")
-                    t_masters = sum(1 for n in tz.namelist() if re.match(r"ppt/slideMasters/slideMaster\d+\.xml$", n))
-                    o_masters = sum(1 for n in oz.namelist() if re.match(r"ppt/slideMasters/slideMaster\d+\.xml$", n))
-                    if t_masters != o_masters:
-                        blockers.append("template-masters: master count %d != template %d" % (o_masters, t_masters))
+                    for label, pat in (("masters", r"ppt/slideMasters/slideMaster\d+\.xml$"),
+                                      ("layouts", r"ppt/slideLayouts/slideLayout\d+\.xml$")):
+                        t_n = sum(1 for n in tz.namelist() if re.match(pat, n))
+                        o_n = sum(1 for n in oz.namelist() if re.match(pat, n))
+                        if t_n != o_n:
+                            blockers.append("template-%s: count %d != template %d" % (label, o_n, t_n))
+                    # every template theme must survive (notes masters may add themeN)
+                    tz_names = set(tz.namelist())
+                    oz_names = set(oz.namelist())
+                    for n in sorted(tz_names):
+                        if re.match(r"ppt/theme/theme\d+\.xml$", n):
+                            if n not in oz_names:
+                                blockers.append("template-theme-missing: %s" % n)
+                            elif tz.read(n) != oz.read(n):
+                                blockers.append("template-theme-changed: %s differs from template" % n)
             except Exception as e:
                 warnings.append("template-fidelity: could not compare (%s)" % e)
+
+        # starting-deck preservation for edit/adapt (auto-detect starting-deck.pptx)
+        starting_path = args.starting
+        effective_mode = build_mode or task_mode or plan_mode
+        if not starting_path and effective_mode in ("edit", "adapt"):
+            for cand in (os.path.join(case_dir, "starting-deck.pptx"),
+                         os.path.join(case_dir, "starting.pptx")):
+                if os.path.isfile(cand):
+                    starting_path = cand
+                    break
+        if starting_path and effective_mode in ("edit", "adapt") and pptx_path:
+            if not os.path.isfile(starting_path):
+                blockers.append("starting-missing: %s" % starting_path)
+            else:
+                sb, sw = _starting_preservation(starting_path, pptx_path, change_log)
+                blockers.extend(sb)
+                warnings.extend(sw)
 
     blockers = list(dict.fromkeys(blockers))
     warnings = list(dict.fromkeys(warnings))
     ok = not blockers
     report = {"ok": ok, "checks": checks, "blockers": blockers, "warnings": warnings,
+              "task_requirements": task_req,
               "summary": {"slides": len(slides), "pdf_pages": pdf.get("pages"),
                           "previews": len(previews),
                           "editable_tables": sum(1 for s in slides if s["has_table"]) if slides else 0}}
@@ -512,6 +747,14 @@ def main():
                 res["exceptions"] = exceptions
             with open(result_path, "w", encoding="utf-8") as fh:
                 json.dump(res, fh, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    # refresh comprehensive compliance_checks now that validation.json exists
+    if os.path.isfile(result_path):
+        try:
+            import finalize
+            finalize.refresh_compliance(result_path, args.output, args.case)
         except Exception:
             pass
 

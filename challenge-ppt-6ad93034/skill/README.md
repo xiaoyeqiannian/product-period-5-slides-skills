@@ -8,10 +8,15 @@ academic slide deck, with genuine PDF/PNG exports and an honest, contract-comple
 ## What it does
 
 1. **Inventory** the real `/input` (case, task, material, workorder, paper, actual
-   PPTX packages) with `scripts/inspect_inputs.py` — including slide size, theme
-   fonts, master/layout counts and existing slides (a template-fidelity oracle).
-2. **Evidence ledger first**: the agent reads the paper and writes one row per atomic
-   claim (exact number + unit + sign + locator + source) into
+   PPTX packages) with `scripts/inspect_inputs.py` — including evidence-backed
+   `requirements` (mode, audience, time budget, exact slide count, language,
+   requested edits, literal table cells) and slide size/theme fonts/master/layout
+   counts/existing slides (a template-fidelity oracle). `scripts/extract_source.py`
+   writes the real page-anchored source text (`pdftotext -layout`, with
+   `pypdf`/stdlib fallbacks recorded) and supplied media paths to
+   `/app/work/source-evidence.md` so quotes/locators come from the actual files.
+2. **Evidence ledger first**: the agent reads `source-evidence.md` and writes one row
+   per atomic claim (exact number + unit + sign + locator + source) into
    `claim-source-ledger.json` **before** authoring. `make_deck.py` also derives and
    merges a ledger entry for every planned claim/citation so the file can never be
    silently absent.
@@ -46,13 +51,20 @@ academic slide deck, with genuine PDF/PNG exports and an honest, contract-comple
 - `python-pptx` for the primary build/edit path (degrades to a ZIP-copy text
   substitution when absent, and records degraded template fidelity; create mode
   requires python-pptx and fails honestly when it is unavailable).
-- `soffice` / `libreoffice` and `pdftoppm` for genuine PDF/PNG export.
+- `soffice` / `libreoffice` and `pdftoppm` for genuine PDF/PNG export; optional
+  `pdftotext` (poppler) gives exact page-anchored source extraction (`extract_source.py`
+  falls back to `pypdf`/stdlib and records the limitation).
 
 ## Usage
 
 ```bash
 python3 scripts/inspect_inputs.py --input /input --out /app/work/inputs-inspection.json
-# agent reads the paper and writes claim-source-ledger.json + slide-plan.json
+python3 scripts/extract_source.py --input /input --out /app/work/source-evidence.md \
+    --json /app/work/source-evidence.json
+# agent reads source-evidence.md and writes claim-source-ledger.json + slide-plan.json
+python3 scripts/run_pipeline.py --input /input --output /app/output --work /app/work \
+    [--plan /app/output/slide-plan.json] [--extra /app/output/result-extra.json]
+# or step-by-step:
 python3 scripts/make_deck.py --plan /app/output/slide-plan.json \
     --template <target-template.pptx> --starting <starting-deck.pptx> \
     --mode create|edit|adapt --media-root /input --out /app/output/presentation.pptx
@@ -64,7 +76,11 @@ python3 scripts/validate_delivery.py --output /app/output --case /input/case.jso
 
 `make_deck.py` writes `build-status.json`, `slide-plan.json` (copy), `change-log.json`
 and `claim-source-ledger.json` next to the deck. `validate_delivery.py` backfills
-`result.json["validation"]` and downgrades a `complete` status when blockers exist.
+`result.json["validation"]`, refreshes comprehensive `compliance_checks`, and
+downgrades a `complete` status when blockers exist. It also enforces parsed
+`task.md` constraints (exact slide count, time budget, requested edits, literal
+table cells), checks untouched slide XML byte-equality for edit/adapt, and verifies
+template masters/layouts/theme bytes when a template/starting deck is found.
 
 See `SKILL.md` for the full runbook and `examples/minimal-call.md` for a minimal call.
 
@@ -158,5 +174,8 @@ Run `scripts/validate_delivery.py` and confirm no blockers: real OOXML PPTX (wit
 editable `<a:tbl>`, embedded `<p:pic>` and note refs), real PDF page objects matching
 the slide count, real PNG dimensions matching `slide-1..N`, non-placeholder `case_id`,
 all `output_contract` fields echoed in `result.json`, non-null `content_map`,
-ledger/change-log present, requested edits applied, and no table/figure covering body
-text on generated slides.
+ledger/change-log present, requested edits applied, task.md constraints satisfied
+(mode, exact slide count, time budget, edits, literal table cells), untouched
+starting-deck slides byte-identical in edit/adapt, template masters/layouts/theme
+inherited, no table/figure covering body text, and comprehensive
+`compliance_checks` (pass/fail/unknown with observed evidence).

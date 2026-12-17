@@ -14,7 +14,12 @@
 真实执行的确定性脚本，Agent 只负责读论文、做取舍和写证据台账：
 
 - `scripts/inspect_inputs.py`：只读盘点 `/input` 并打开真实 PPTX，报出页面尺寸、主题字体、
-  母版/布局/现有页与备注计数——模板保真的可证伪 oracle。
+  母版/布局/现有页与备注计数——模板保真的可证伪 oracle；并把 `task.md`/material/workorder 的
+  硬约束解析成带原文证据的 `requirements`（模式、受众、时间、精确页数、语言、指定编辑、字面
+  表格单元格、可用 PPTX）。
+- `scripts/extract_source.py`：把随包 PDF 逐页抽取为带 `### page N` 标记的
+  `/app/work/source-evidence.md`（`pdftotext -layout`，缺失时回退 `pypdf`/stdlib 并如实记录），
+  同时列出真实媒体路径，供台账逐条引用原始页码与原文，不靠记忆或猜测。
 - `scripts/make_deck.py`：确定性生成/编辑。create 从 `target-template.pptx` 继承母版/布局/
   主题/sldSz，并严格输出 `len(slides)` 页（多页模板多余页移除、复用页残留样张文字清理）；
   edit/adapt 从 `starting-deck.pptx` 出发，**逐页保留原文标签为字面子串**，只改任务显式
@@ -30,7 +35,14 @@
 - `scripts/finalize.py` + `scripts/validate_delivery.py`：先写/后验 `result.json`（真 `case_id` +
   全部 `output_contract` 字段 + 非空 `content_map` + 实际产物路径 + status 与实际一致，构建失败
   强制 failed、缺对象 partial），机械复核 OOXML/PDF/PNG/可编辑表/非占位 case_id，并核对页数、
-  计划图表落地、编辑命中、讲稿引用、ledger/change-log、时间预算、图表遮挡与模板尺寸/母版保真。
+  计划图表落地、编辑命中、讲稿引用、ledger/change-log、时间预算、图表遮挡、**task.md 硬约束**
+  （模式/页数/时间/指定编辑/字面表格单元格）、edit/adapt 未改页 XML 逐字节不变，以及模板
+  尺寸/母版/布局/主题字节保真；`compliance_checks` 覆盖模式、受众、时间分配、精确页数、起始稿
+  保真、模板继承、字体、配色、页脚、讲稿、证据映射、可编辑性、导出与渲染，逐项给出观测证据与
+  pass/fail/unknown。
+- `scripts/run_pipeline.py`：计划写好后的单命令流水线，自动识别真实模板/起始稿/模式，依次
+  执行 inspect → extract → make_deck → render → finalize → validate；计划或基准稿缺失时以
+  退出码 2 给出解析出的 requirements 与明确提示，不伪造内容、不猜路径。
 
 运行方式、输入输出、异常处理、已知限制与自查方法见 `SKILL.md` / `README.md` /
 `examples/minimal-call.md`。

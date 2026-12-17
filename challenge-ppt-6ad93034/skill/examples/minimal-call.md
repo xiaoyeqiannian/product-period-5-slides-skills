@@ -10,14 +10,16 @@ The agent follows the `SKILL.md` runbook and ends with:
 
 ```bash
 python3 scripts/inspect_inputs.py --input /input --out /app/work/inputs-inspection.json
-python3 scripts/make_deck.py --plan /app/output/slide-plan.json \
-    --template /input/target-template.pptx --mode create \
-    --media-root /input --out /app/output/presentation.pptx
-python3 scripts/render_export.py --output /app/output
-python3 scripts/finalize.py --case /input/case.json --output /app/output
-python3 scripts/validate_delivery.py --output /app/output --case /input/case.json \
-    --report /app/output/validation.json --template /input/target-template.pptx
+python3 scripts/extract_source.py --input /input --out /app/work/source-evidence.md
+# use the real page-anchored evidence + parsed requirements to author the plan
+python3 scripts/run_pipeline.py --input /input --output /app/output --work /app/work
+# (auto-discovers mode/template/starting deck; or run make_deck/render/finalize/validate)
 ```
+
+The validator enforces the parsed `task.md` requirements (mode, exact slide count,
+time budget, requested edits, literal table cells), preserves untouched slide XML
+byte-for-byte in edit/adapt, checks template masters/layouts/theme bytes, and writes
+comprehensive `compliance_checks` with observed evidence.
 
 The plan must set `slide_count` equal to `len(slides)` and give each slide a `duration_sec`
 so the per-slide durations sum to `time_budget_min * 60`. For edit/adapt also set the
